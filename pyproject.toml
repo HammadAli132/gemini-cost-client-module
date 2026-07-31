@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-cost-client"
+version = "0.1.0"
+description = "Gemini calling client with accurate built-in cost tracking (tiered pricing + thinking tokens, JSON logs)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai>=0.3.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["gemini_cost_client*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+]
