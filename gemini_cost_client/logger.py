@@ -74,10 +74,12 @@ class CostLogger:
             # this module predates, so arithmetic below never KeyErrors.
             for key, default in self._empty_price_results(config).items():
                 self.data["priceResults"].setdefault(key, default)
-            # thinking_budget/generation_mode describe the config in effect,
-            # not accumulated totals -- refresh them on every construction
-            # (including a resumed restart) the same way metaData is refreshed.
+            # The thinking settings/generation_mode describe the config in
+            # effect, not accumulated totals -- refresh them on every
+            # construction (including a resumed restart) the same way
+            # metaData is refreshed.
             self.data["priceResults"]["thinking_budget"] = config.thinking_budget
+            self.data["priceResults"]["thinking_level"] = config.thinking_level_value
             self.data["priceResults"]["generation_mode"] = self._mode_value(config)
             self.data.setdefault("logs", [])
         else:
@@ -135,7 +137,10 @@ class CostLogger:
     def _empty_price_results(cls, config: GeminiConfig) -> dict:
         return {
             "total_calls": 0,
+            # Only one of these is ever non-None: thinking_budget for the
+            # legacy Gemini 2.5 family, thinking_level for 3.0 and above.
             "thinking_budget": config.thinking_budget,
+            "thinking_level": config.thinking_level_value,
             "generation_mode": cls._mode_value(config),
             "total_input_tokens": 0,
             "total_cached_tokens": 0,

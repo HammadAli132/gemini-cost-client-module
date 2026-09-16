@@ -3,11 +3,14 @@ client.py
 
 Thin wrapper around google.genai that:
 
-  - Applies GeminiConfig's model + thinking_budget to every call, so a
+  - Applies GeminiConfig's model + thinking setting to every call, so a
     caller can never "forget" to set thinking_config -- the exact gap that
     let one script in the codebase this module replaces silently run a
     thinking-capable model with its (uncosted, un-audited) default
-    thinking behavior.
+    thinking behavior. Which parameter gets sent (`thinking_level` for
+    Gemini 3.0+, the legacy `thinking_budget` for the 2.5 family) follows
+    from the config, which has already validated the pairing against the
+    model -- so exactly one is ever put on the wire.
   - Retries transient failures with exponential backoff.
   - In batched mode (`run_batches`), runs many calls concurrently (bounded
     by `max_concurrency`) with per-item resumable checkpointing: completed
@@ -34,6 +37,24 @@ from .logger import CostLogger
 from .utils import load_api_key
 
 T = TypeVar("T")
+
+
+def _require_thinking_level_support() -> None:
+    """Fail with an actionable message if the installed google-genai is old
+    enough that ThinkingConfig has no `thinking_level` field.
+
+    Without this the SDK raises a bare pydantic "unexpected keyword"
+    somewhere inside the request builder, which reads like a bug in this
+    module rather than what it is: an SDK predating the parameter that
+    every Gemini 3.0+ model now requires.
+    """
+    fields = getattr(genai_types.ThinkingConfig, "model_fields", None)
+    if fields is not None and "thinking_level" not in fields:
+        raise RuntimeError(
+            "The installed google-genai SDK's ThinkingConfig has no "
+            "`thinking_level` field, so thinking depth cannot be set on Gemini "
+            "3.0+ models. Upgrade the SDK (e.g. `uv pip install -U google-genai`)."
+        )
 
 
 class PartialBatchError(Exception):
@@ -85,7 +106,15 @@ class GeminiClient:
             kwargs["response_mime_type"] = response_mime_type
         if response_schema is not None:
             kwargs["response_schema"] = response_schema
-        if self.config.thinking_budget is not None:
+        # Exactly one thinking parameter, never both: GeminiConfig has
+        # already rejected the combinations the API would 400 on or ignore,
+        # so this only has to pick whichever one the config carries.
+        if self.config.thinking_level is not None:
+            _require_thinking_level_support()
+            kwargs["thinking_config"] = genai_types.ThinkingConfig(
+                thinking_level=self.config.thinking_level_value
+            )
+        elif self.config.thinking_budget is not None:
             kwargs["thinking_config"] = genai_types.ThinkingConfig(
                 thinking_budget=self.config.thinking_budget
             )

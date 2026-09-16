@@ -7,12 +7,95 @@ derive everything they do from it -- there is no hardcoded pricing or
 thinking-token handling anywhere else in this module, so fixing a price or
 a thinking-budget mistake means editing one config, not hunting through
 call sites.
+
+Two thinking parameters, split by model generation
+--------------------------------------------------
+Gemini changed how thinking depth is requested at the 3.0 boundary, and the
+two spellings are mutually exclusive:
+
+  - `thinking_budget` (int) -- the LEGACY parameter. Accepted only by
+    Gemini 2.5-family models (e.g. gemini-2.5-flash). Models at 3.0 and
+    above have dropped support for it: pass it there and it is silently
+    ignored, which means a run you believed was capped is not.
+  - `thinking_level` (str: "minimal" | "low" | "medium" | "high") -- the
+    current parameter, for every model at 3.0 and above (gemini-3.1-pro-preview,
+    gemini-3.5-flash, gemini-3.6-flash, ...). "medium" is what the API
+    applies when the parameter is omitted.
+
+Sending BOTH in one request makes the API reject it with a 400. Rather than
+let either failure mode reach the wire, GeminiConfig validates the pairing
+at construction time and raises ThinkingParameterError -- so a mismatch
+fails immediately, loudly, and before a single billed call is made.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
+
+
+class ThinkingLevel(str, Enum):
+    """The four values `thinking_level` accepts on Gemini 3.0+ models.
+
+    MEDIUM is the API's own default: omit thinking_level entirely (leave it
+    None) and the model behaves as if MEDIUM were passed. Setting it
+    explicitly is still worth doing -- it gets recorded in the cost log, so
+    the log says what depth the run actually asked for instead of leaving a
+    reader to assume.
+    """
+
+    MINIMAL = "minimal"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class ThinkingParameterError(ValueError):
+    """Raised when a config pairs a thinking parameter with a model
+    generation that doesn't accept it (or sets both at once).
+
+    Deliberately fatal rather than a warning: the two failure modes it
+    guards against are a silently-ignored budget (real spend, no cap) and a
+    400 from the API (no result, wasted round trip). Both are worse caught
+    at the wire than at config construction.
+    """
+
+
+# Model ids come in several shapes -- "gemini-2.5-flash",
+# "models/gemini-3.1-pro-preview", "publishers/google/models/gemini-3.5-flash"
+# -- so the version is searched for anywhere in the string rather than
+# anchored to the start.
+_GEMINI_VERSION_RE = re.compile(r"gemini-(\d+)(?:[._](\d+))?", re.IGNORECASE)
+
+# The generation at which thinking_budget was replaced by thinking_level.
+THINKING_LEVEL_MIN_VERSION = (3, 0)
+
+
+def gemini_version(model: str) -> tuple[int, int] | None:
+    """Parse (major, minor) out of a Gemini model id, or None if the name
+    doesn't carry a recognisable version (a custom alias, a tuned-model
+    resource path, a test stub). None means "unknown" -- callers must treat
+    it as "can't tell", never as "old"."""
+    match = _GEMINI_VERSION_RE.search(model or "")
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2) or 0)
+
+
+def thinking_parameter_for(model: str) -> str | None:
+    """Which thinking parameter this model accepts: "thinking_level" for
+    3.0 and above, "thinking_budget" for anything older (the 2.5 family), or
+    None when the model id carries no parseable version.
+
+    None is not an error -- for an unrecognised id this module can't know
+    which generation it belongs to, so it accepts either parameter (but
+    never both) and leaves the choice to the caller.
+    """
+    version = gemini_version(model)
+    if version is None:
+        return None
+    return "thinking_level" if version >= THINKING_LEVEL_MIN_VERSION else "thinking_budget"
 
 
 class GenerationMode(str, Enum):
@@ -133,6 +216,13 @@ class GeminiConfig:
     pricing: TieredPricing
 
     # --- Thinking ---
+    # Set AT MOST ONE of thinking_budget / thinking_level, and it must be
+    # the one this model's generation accepts -- see the module docstring.
+    # __post_init__ enforces both rules.
+
+    # LEGACY, Gemini 2.5-family models ONLY (e.g. gemini-2.5-flash). Models
+    # at 3.0+ ignore this parameter outright, so setting it there is
+    # rejected rather than sent.
     # None   = don't send thinking_config at all (non-thinking model).
     # -1     = dynamic budget, model decides depth.
     # 0      = thinking disabled (only valid on models that allow disabling it).
@@ -141,6 +231,15 @@ class GeminiConfig:
     #          disabled; verify the floor for whatever model you're using
     #          before assuming 128 is valid for it too).
     thinking_budget: int | None = None
+
+    # CURRENT, Gemini 3.0+ models ONLY (gemini-3.1-pro-preview,
+    # gemini-3.5-flash, gemini-3.6-flash, ...). Accepts a ThinkingLevel or
+    # its plain string ("minimal" / "low" / "medium" / "high"); the string
+    # is normalised to a ThinkingLevel here, so an invalid value fails at
+    # config construction rather than as a 400 mid-run.
+    # None = don't send thinking_config at all; the API then applies its own
+    #        default, which is "medium".
+    thinking_level: ThinkingLevel | str | None = None
 
     # --- Generation shape ---
     mode: GenerationMode = GenerationMode.STANDARD
@@ -183,6 +282,77 @@ class GeminiConfig:
             raise ValueError(f"max_concurrency must be >= 1 (got {self.max_concurrency}).")
         if self.max_per_call < 1:
             raise ValueError(f"max_per_call must be >= 1 (got {self.max_per_call}).")
+        self._normalize_thinking_level()
+        self._validate_thinking_parameters()
+
+    def _normalize_thinking_level(self) -> None:
+        """Coerce thinking_level to a ThinkingLevel, rejecting anything that
+        isn't one of the four accepted values."""
+        if self.thinking_level is None:
+            return
+        raw = getattr(self.thinking_level, "value", self.thinking_level)
+        allowed = ", ".join(level.value for level in ThinkingLevel)
+        if not isinstance(raw, str):
+            raise ThinkingParameterError(
+                f"thinking_level must be a string (one of: {allowed}), got "
+                f"{type(self.thinking_level).__name__} {self.thinking_level!r}. "
+                "Note that thinking_level is NOT a token count -- if you meant to "
+                "cap tokens on a Gemini 2.5 model, use thinking_budget instead."
+            )
+        try:
+            self.thinking_level = ThinkingLevel(raw.strip().lower())
+        except ValueError:
+            raise ThinkingParameterError(
+                f"thinking_level must be one of: {allowed} (got {raw!r})."
+            ) from None
+
+    def _validate_thinking_parameters(self) -> None:
+        """Reject any thinking parameter this model's generation won't honour.
+
+        Both mistakes this catches are invisible at the call site and
+        expensive at the wire: a thinking_budget sent to a 3.0+ model is
+        silently ignored (the run is uncapped and you pay for it), and both
+        parameters together are a hard 400.
+        """
+        expected = thinking_parameter_for(self.model)
+
+        if self.thinking_budget is not None and self.thinking_level is not None:
+            raise ThinkingParameterError(
+                f"Both thinking_budget ({self.thinking_budget}) and thinking_level "
+                f"({self.thinking_level_value!r}) are set for model {self.model!r}. "
+                "The Gemini API rejects a request carrying both with a 400 -- set "
+                "exactly one: thinking_level for models 3.0 and above, "
+                "thinking_budget for the legacy Gemini 2.5 family."
+            )
+
+        if self.thinking_budget is not None and expected == "thinking_level":
+            raise ThinkingParameterError(
+                f"thinking_budget is not supported by {self.model!r}. It is a legacy "
+                "parameter accepted only by the Gemini 2.5 family (e.g. "
+                "gemini-2.5-flash); every model from 3.0 onward ignores it outright, "
+                "so the run would silently execute with no thinking cap at all and "
+                "bill you for it.\n"
+                "Use thinking_level instead:\n"
+                "    GeminiConfig(..., thinking_level=\"medium\")\n"
+                f"Accepted values: {', '.join(level.value for level in ThinkingLevel)} "
+                "(medium is the API default when omitted)."
+            )
+
+        if self.thinking_level is not None and expected == "thinking_budget":
+            raise ThinkingParameterError(
+                f"thinking_level is not supported by {self.model!r}. It was introduced "
+                "with Gemini 3.0; models in the legacy 2.5 family still take a token "
+                "budget.\n"
+                "Use thinking_budget instead:\n"
+                "    GeminiConfig(..., thinking_budget=-1)   # dynamic, or a fixed "
+                "token count, or 0 to disable"
+            )
+
+    @property
+    def thinking_level_value(self) -> str | None:
+        """thinking_level as a plain JSON-safe string (or None) -- what gets
+        written to logs and handed to the SDK."""
+        return getattr(self.thinking_level, "value", self.thinking_level)
 
     def to_metadata(self) -> dict:
         """Everything about this config, embedded verbatim in the JSON log's
@@ -192,6 +362,7 @@ class GeminiConfig:
             "model": self.model,
             "pricing": self.pricing.as_dict(),
             "thinking_budget": self.thinking_budget,
+            "thinking_level": self.thinking_level_value,
             "mode": self.mode.value if isinstance(self.mode, GenerationMode) else self.mode,
             "max_per_call": self.max_per_call,
             "batch_size": self.batch_size,
