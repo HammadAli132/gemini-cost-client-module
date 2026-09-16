@@ -1,6 +1,6 @@
 """
 Tests for GeminiClient.run_batches() -- resumable, concurrently-dispatched
-batch runner (batched generation mode). Fully offline: process_fn calls
+batch runner (real-time API, STANDARD mode). Fully offline: process_fn calls
 client.generate() against the FakeGenaiClient, never real google.genai.
 """
 
@@ -16,7 +16,7 @@ from gemini_cost_client.config import GenerationMode
 
 
 async def _process_fn(client, batch, call_index):
-    """Simulates packing several items into one Gemini call (batched mode):
+    """Simulates packing several items into one Gemini call:
     one client.generate() call per batch, returns one output row per item."""
     response = await client.generate(
         contents=json.dumps([item["id"] for item in batch]),
@@ -42,7 +42,7 @@ def _read_jsonl(path) -> list[dict]:
 
 def test_run_batches_writes_all_rows_standard_run(build_client, tmp_path, flat_pricing):
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=2, max_concurrency=2
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=2, max_concurrency=2
     )
     client = build_client(config)
     output_path = tmp_path / "output.jsonl"
@@ -65,7 +65,7 @@ def test_run_batches_writes_all_rows_standard_run(build_client, tmp_path, flat_p
 
 def test_run_batches_resumable_skips_already_done_ids_on_restart(build_client, tmp_path, flat_pricing):
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=1,
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=1,
         max_concurrency=1, resumable=True,
     )
     output_path = tmp_path / "output.jsonl"
@@ -99,7 +99,7 @@ def test_run_batches_non_resumable_ignores_existing_output_and_redoes_all(build_
     """resumable=False must not skip ids already present in output_path --
     it has no notion of 'already done'."""
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=1,
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=1,
         max_concurrency=1, resumable=False,
     )
     output_path = tmp_path / "output.jsonl"
@@ -123,7 +123,7 @@ def test_run_batches_non_resumable_ignores_existing_output_and_redoes_all(build_
 
 def test_run_batches_all_done_makes_no_calls(build_client, tmp_path, flat_pricing, capsys):
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=1, resumable=True
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=1, resumable=True
     )
     output_path = tmp_path / "output.jsonl"
     output_path.write_text(
@@ -145,7 +145,7 @@ def test_call_index_continues_across_resumed_runs(build_client, tmp_path, flat_p
     resumable cost log ended up with duplicate call_index values ([0,1,0,1])
     and couldn't be ordered or deduped by it."""
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=1,
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=1,
         max_concurrency=1, resumable=True,
     )
     output_path = tmp_path / "output.jsonl"
@@ -170,7 +170,7 @@ def test_call_index_continues_across_resumed_runs(build_client, tmp_path, flat_p
 
 def test_run_batches_failed_batch_is_not_written_and_retried_next_run(build_client, tmp_path, flat_pricing):
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=1,
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=1,
         max_concurrency=1, resumable=True, max_retries=1, retry_base_delay_s=0.0,
     )
     output_path = tmp_path / "output.jsonl"
@@ -225,7 +225,7 @@ def test_partial_batch_error_persists_completed_rows(build_client, tmp_path, fla
     """Regression test for the re-billing gap: a batch that dies partway
     keeps the rows it already paid for, so they aren't re-sent next run."""
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=4,
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=4,
         max_concurrency=1, resumable=True,
     )
     output_path = tmp_path / "output.jsonl"
@@ -270,7 +270,7 @@ def test_without_partial_handling_succeeded_calls_are_rebilled(build_client, tmp
     """Documents the cost of NOT using PartialBatchError: the same failure
     with a bare exception discards paid-for work and re-bills it on resume."""
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=4,
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=4,
         max_concurrency=1, resumable=True,
     )
     output_path = tmp_path / "output.jsonl"
@@ -307,7 +307,7 @@ def test_async_generator_process_fn_checkpoints_incrementally(build_client, tmp_
     """An async-generator process_fn flushes each yielded row-list to disk
     immediately, so a later failure in the same batch keeps earlier work."""
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=4,
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=4,
         max_concurrency=1, resumable=True,
     )
     output_path = tmp_path / "output.jsonl"
@@ -340,7 +340,7 @@ def test_async_generator_process_fn_checkpoints_incrementally(build_client, tmp_
 
 def test_async_generator_success_path_writes_all_rows(build_client, tmp_path, flat_pricing):
     config = make_config(
-        tmp_path, flat_pricing, mode=GenerationMode.BATCHED, batch_size=3,
+        tmp_path, flat_pricing, mode=GenerationMode.STANDARD, batch_size=3,
         max_concurrency=2, resumable=True,
     )
     output_path = tmp_path / "output.jsonl"

@@ -60,6 +60,7 @@ class CostLogger:
 
         existing = self._load_existing() if config.resumable and self.log_path.exists() else None
         if existing is not None:
+            self._refuse_mixed_api_log(existing, config)
             self.data = existing
             # Refresh metaData to the config this process was constructed
             # with (e.g. pricing may have been corrected since the last
@@ -128,6 +129,27 @@ class CostLogger:
             return None
         return data
 
+    def _refuse_mixed_api_log(self, existing: dict, config: GeminiConfig) -> None:
+        """Refuse to resume a log whose entries came through the other API.
+
+        Real-time and Batch API calls bill at different rates; one log
+        holding both would report a blended $/1M rate that describes
+        neither. Decided from the entries themselves (batch entries carry
+        `batch_job`), not the stored `mode` label -- logs written before the
+        Batch API existed here say "batched" for what were real-time calls.
+        """
+        entries = [e for e in existing.get("logs", []) if isinstance(e, dict) and e.get("label") != "cache_storage"]
+        has_batch = any(e.get("batch_job") for e in entries)
+        has_realtime = any(not e.get("batch_job") for e in entries)
+        mode = self._mode_value(config)
+        if (mode == "batched" and has_realtime) or (mode == "standard" and has_batch):
+            other = "real-time (STANDARD)" if mode == "batched" else "Batch API (BATCHED)"
+            raise ValueError(
+                f"{self.log_path} already holds {other} calls, but this config is mode={mode!r}. "
+                "The two APIs bill at different rates, so they can't share a cost log -- "
+                "give this config a different log_name."
+            )
+
     @staticmethod
     def _mode_value(config: GeminiConfig) -> str:
         mode = config.mode
@@ -173,16 +195,26 @@ class CostLogger:
         n_items: int,
         usage,
         extra: dict | None = None,
+        *,
+        batch_job: str | None = None,
+        batch_key: str | None = None,
     ) -> CallCost:
         """Price one call's usage, append it to the log, flush to disk, and
         return the CallCost (so a caller can e.g. print running spend).
+
+        Pass `batch_job` (the Batch API job name) for a response collected
+        from a batch job: it is priced at the discounted batch rate
+        (`TieredPricing.for_batch()`) instead of the real-time rate, and
+        tagged with `batch_job`/`batch_key` so `logged_batch_keys()` can tell
+        a resumed run it has already been billed.
 
         All-or-nothing: if the flush fails (full disk, or an `extra` value
         that isn't JSON-serialisable) the in-memory totals and `logs` are
         rolled back before the error propagates, so a failed write can never
         leave this logger reporting spend it didn't successfully persist.
         """
-        cc = price_call(usage, self.config.pricing)
+        pricing = self.config.pricing.for_batch() if batch_job is not None else self.config.pricing
+        cc = price_call(usage, pricing)
 
         prev_price_results = dict(self.data["priceResults"])
         prev_last_updated = self.data["metaData"].get("last_updated")
@@ -230,6 +262,9 @@ class CostLogger:
             "call_cost_usd": round(cc.cost_usd, 6),
             "cumulative_cost_usd": round(pr["total_cost_usd"], 6),
         }
+        if batch_job is not None:
+            entry["batch_job"] = batch_job
+            entry["batch_key"] = batch_key
         if extra:
             entry["extra"] = extra
 
@@ -243,6 +278,20 @@ class CostLogger:
             self.data["metaData"]["last_updated"] = prev_last_updated
             raise
         return cc
+
+    def logged_batch_keys(self, batch_job: str) -> set[str]:
+        """Request keys from `batch_job` that already have a cost entry.
+
+        Collecting a finished batch job logs cost and writes output rows
+        per response, and those two writes can't be made atomic together.
+        If a run dies between them, the rerun re-collects the same job --
+        this is what stops it billing those responses a second time.
+        """
+        return {
+            entry["batch_key"]
+            for entry in self.data["logs"]
+            if entry.get("batch_job") == batch_job and entry.get("batch_key") is not None
+        }
 
     def record_cache_storage(self, tokens: int, elapsed_seconds: float) -> float:
         """Log the hourly storage cost of an explicit context cache that just

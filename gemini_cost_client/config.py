@@ -31,7 +31,7 @@ fails immediately, loudly, and before a single billed call is made.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 
@@ -99,13 +99,38 @@ def thinking_parameter_for(model: str) -> str | None:
 
 
 class GenerationMode(str, Enum):
-    """Informational only -- recorded in the log's metadata so a log file is
-    self-describing. GeminiClient doesn't branch on this; you call
-    `.generate()` directly for one-off calls or `.run_batches()` for the
-    resumable/concurrent pattern, regardless of what this says."""
+    """Which Gemini API a config's calls go through. Enforced, not just
+    recorded: the two APIs bill at different rates, so a log whose metadata
+    says one mode must never contain calls made through the other.
 
-    STANDARD = "standard"   # one generate_content call per item
-    BATCHED = "batched"     # multiple items packed into one prompt/call
+    STANDARD -- the real-time `generate_content` API, billed at full price.
+        Used by `GeminiClient.generate()` and `GeminiClient.run_batches()`
+        (the latter dispatches many real-time calls concurrently; it is
+        NOT the Batch API, despite the name).
+    BATCHED  -- the asynchronous Gemini Batch API (`batches.create`), billed
+        at `TieredPricing.batch_price_multiplier` of the real-time rate
+        (50% by default). Used by `GeminiClient.run_batch_job()`. Requests
+        are queued server-side and may take hours to finish.
+    """
+
+    STANDARD = "standard"
+    BATCHED = "batched"
+
+
+class BatchInput(str, Enum):
+    """How run_batch_job() hands requests to the Batch API.
+
+    INLINE -- requests embedded in the create call. Simplest, but the whole
+        request body is capped at ~20MB by the API.
+    FILE   -- requests written to a JSONL file, uploaded via the Files API,
+        and referenced by name. For large jobs.
+    AUTO   -- INLINE when the serialized requests fit under
+        `GeminiConfig.batch_inline_max_bytes`, FILE otherwise.
+    """
+
+    AUTO = "auto"
+    INLINE = "inline"
+    FILE = "file"
 
 
 @dataclass(frozen=True)
@@ -152,6 +177,43 @@ class TieredPricing:
     cache_read_price_per_m: float | None = None
     cache_read_price_per_m_high: float | None = None
     cache_read_price_per_m_by_modality: dict[str, float] | None = None
+    # Batch API discount, applied to every per-token rate above (input,
+    # output, and cache reads, both tiers) for calls made through
+    # GeminiClient.run_batch_job(). Gemini currently bills batch requests at
+    # 50% of the real-time price; verify against current published pricing,
+    # and set 1.0 to price batch calls at full rate.
+    batch_price_multiplier: float = 0.5
+
+    def __post_init__(self) -> None:
+        if self.batch_price_multiplier <= 0:
+            raise ValueError(
+                f"batch_price_multiplier must be > 0 (got {self.batch_price_multiplier})."
+            )
+
+    def for_batch(self) -> "TieredPricing":
+        """This pricing with batch_price_multiplier folded into every
+        per-token rate. The returned copy has a multiplier of 1.0, so
+        calling for_batch() on it again never discounts twice."""
+        m = self.batch_price_multiplier
+
+        def scale(price: float | None) -> float | None:
+            return None if price is None else price * m
+
+        return replace(
+            self,
+            input_price_per_m=self.input_price_per_m * m,
+            output_price_per_m=self.output_price_per_m * m,
+            input_price_per_m_high=scale(self.input_price_per_m_high),
+            output_price_per_m_high=scale(self.output_price_per_m_high),
+            cache_read_price_per_m=scale(self.cache_read_price_per_m),
+            cache_read_price_per_m_high=scale(self.cache_read_price_per_m_high),
+            cache_read_price_per_m_by_modality=(
+                {k: v * m for k, v in self.cache_read_price_per_m_by_modality.items()}
+                if self.cache_read_price_per_m_by_modality
+                else self.cache_read_price_per_m_by_modality
+            ),
+            batch_price_multiplier=1.0,
+        )
 
     def rate_for(self, prompt_tokens: int) -> tuple[float, float, str]:
         """Return (input_price_per_m, output_price_per_m, tier_label) for a
@@ -206,6 +268,7 @@ class TieredPricing:
                 if self.cache_read_price_per_m_by_modality
                 else None
             ),
+            "batch_price_multiplier": self.batch_price_multiplier,
         }
 
 
@@ -242,10 +305,27 @@ class GeminiConfig:
     thinking_level: ThinkingLevel | str | None = None
 
     # --- Generation shape ---
+    # STANDARD = real-time API (generate / run_batches); BATCHED = Gemini
+    # Batch API (run_batch_job). Enforced -- see GenerationMode.
     mode: GenerationMode = GenerationMode.STANDARD
     max_per_call: int = 1          # items/sentences generated (or processed) per Gemini call
-    batch_size: int = 1            # work items grouped into one call, for run_batches()
-    max_concurrency: int = 5
+    batch_size: int = 1            # work items packed into one request, for run_batches() and run_batch_job()
+    max_concurrency: int = 5       # concurrent real-time calls in run_batches()
+
+    # --- Batch API (mode=BATCHED, run_batch_job() only) ---
+    # Requests per submitted batch job. None = every pending request in one
+    # job. Smaller jobs finish (and checkpoint) independently, so a failed
+    # or expired job only costs that slice a resubmission.
+    max_requests_per_job: int | None = None
+    # How often to poll a submitted job's state. Jobs typically take minutes
+    # to hours; polling faster than this gains nothing.
+    batch_poll_interval_s: float = 30.0
+    # Inline vs uploaded-file request delivery -- see BatchInput.
+    batch_input: BatchInput | str = BatchInput.AUTO
+    # AUTO switches to FILE above this serialized size. The API's inline cap
+    # is ~20MB for the whole request; this leaves headroom for envelope
+    # overhead.
+    batch_inline_max_bytes: int = 15_000_000
 
     # --- Retries ---
     max_retries: int = 5
@@ -282,6 +362,24 @@ class GeminiConfig:
             raise ValueError(f"max_concurrency must be >= 1 (got {self.max_concurrency}).")
         if self.max_per_call < 1:
             raise ValueError(f"max_per_call must be >= 1 (got {self.max_per_call}).")
+        try:
+            self.mode = GenerationMode(getattr(self.mode, "value", self.mode))
+        except ValueError:
+            allowed = ", ".join(m.value for m in GenerationMode)
+            raise ValueError(f"mode must be one of: {allowed} (got {self.mode!r}).") from None
+        try:
+            self.batch_input = BatchInput(getattr(self.batch_input, "value", self.batch_input))
+        except ValueError:
+            allowed = ", ".join(b.value for b in BatchInput)
+            raise ValueError(f"batch_input must be one of: {allowed} (got {self.batch_input!r}).") from None
+        if self.max_requests_per_job is not None and self.max_requests_per_job < 1:
+            raise ValueError(
+                f"max_requests_per_job must be >= 1 or None (got {self.max_requests_per_job})."
+            )
+        if self.batch_poll_interval_s < 0:
+            raise ValueError(f"batch_poll_interval_s must be >= 0 (got {self.batch_poll_interval_s}).")
+        if self.batch_inline_max_bytes < 1:
+            raise ValueError(f"batch_inline_max_bytes must be >= 1 (got {self.batch_inline_max_bytes}).")
         self._normalize_thinking_level()
         self._validate_thinking_parameters()
 
@@ -367,6 +465,10 @@ class GeminiConfig:
             "max_per_call": self.max_per_call,
             "batch_size": self.batch_size,
             "max_concurrency": self.max_concurrency,
+            "max_requests_per_job": self.max_requests_per_job,
+            "batch_poll_interval_s": self.batch_poll_interval_s,
+            "batch_input": getattr(self.batch_input, "value", self.batch_input),
+            "batch_inline_max_bytes": self.batch_inline_max_bytes,
             "max_retries": self.max_retries,
             "retry_base_delay_s": self.retry_base_delay_s,
             "resumable": self.resumable,

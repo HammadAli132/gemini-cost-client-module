@@ -12,13 +12,22 @@ Thin wrapper around google.genai that:
     from the config, which has already validated the pairing against the
     model -- so exactly one is ever put on the wire.
   - Retries transient failures with exponential backoff.
-  - In batched mode (`run_batches`), runs many calls concurrently (bounded
+  - With `run_batches`, runs many real-time calls concurrently (bounded
     by `max_concurrency`) with per-item resumable checkpointing: completed
     batches are flushed to output_path immediately, and already-done ids
     are skipped on restart -- a mid-run crash only replays in-flight work,
     never previously-written batches.
   - Logs every call's real cost (tiered pricing + thinking tokens) via
     CostLogger automatically -- callers never touch pricing math directly.
+  - For GenerationMode.BATCHED, submits work through the real Gemini Batch
+    API (`run_batch_job`) instead of real-time calls -- discounted, async,
+    and resumable across restarts without resubmitting in-flight jobs. See
+    batch_jobs.py.
+
+Which of those a client may do is fixed by `config.mode`: generate() and
+run_batches() are real-time (STANDARD only); run_batch_job() is the Batch
+API (BATCHED only). The two bill at different rates, so a config -- and the
+cost log it writes -- is never allowed to mix them.
 """
 
 from __future__ import annotations
@@ -32,7 +41,8 @@ from typing import Any, Awaitable, Callable, TypeVar
 from google import genai
 from google.genai import types as genai_types
 
-from .config import GeminiConfig
+from .batch_jobs import BatchJobRunner
+from .config import GeminiConfig, GenerationMode
 from .logger import CostLogger
 from .utils import load_api_key
 
@@ -95,6 +105,23 @@ class GeminiClient:
         self._client = genai.Client(api_key=api_key)
         self.cost_logger = CostLogger(config)
 
+    def _require_mode(self, mode: GenerationMode, method: str) -> None:
+        if self.config.mode == mode:
+            return
+        if mode == GenerationMode.STANDARD:
+            hint = (
+                "This config is mode=BATCHED, which bills at Batch API rates. Real-time calls "
+                "need a separate GeminiConfig with mode=GenerationMode.STANDARD (and its own "
+                "log_name), or use run_batch_job() to go through the Batch API."
+            )
+        else:
+            hint = (
+                "This config is mode=STANDARD (real-time API). To use the Batch API, construct "
+                "the config with mode=GenerationMode.BATCHED (and its own log_name). "
+                "run_batches() is the real-time concurrent runner, not the Batch API."
+            )
+        raise RuntimeError(f"{method}() requires mode={mode.value!r}, got {self.config.mode.value!r}. {hint}")
+
     def _generation_config(
         self,
         response_mime_type: str | None,
@@ -140,6 +167,7 @@ class GeminiClient:
         errored out before returning), so nothing is logged for them beyond
         the error itself.
         """
+        self._require_mode(GenerationMode.STANDARD, "generate")
         gen_config = self._generation_config(response_mime_type, response_schema, extra_config)
 
         last_exc: Exception | None = None
@@ -181,7 +209,11 @@ class GeminiClient:
         id_field: str = "id",
         error_log_path: str | Path | None = None,
     ) -> None:
-        """Resumable, concurrently-dispatched batch runner.
+        """Resumable, concurrently-dispatched runner of REAL-TIME calls.
+
+        Despite the name this is not the Gemini Batch API -- every call is a
+        full-price generate_content call, just many at once. For the
+        discounted asynchronous Batch API, use run_batch_job().
 
         `process_fn(client, batch, call_index)` must call `client.generate(...)`
         itself (so its cost gets logged) and return the list of JSON-serialisable
@@ -212,6 +244,7 @@ class GeminiClient:
         A process_fn making a single call per batch needs neither; returning
         a plain list is already all-or-nothing and safe.
         """
+        self._require_mode(GenerationMode.STANDARD, "run_batches")
         output_path = Path(output_path)
         done_ids = self._load_done_ids(output_path, id_field) if self.config.resumable else set()
         pending = [it for it in items if id_fn(it) not in done_ids]
@@ -298,6 +331,66 @@ class GeminiClient:
         finally:
             if error_log:
                 error_log.close()
+
+    async def run_batch_job(
+        self,
+        items: list[T],
+        *,
+        id_fn: Callable[[T], str],
+        request_fn: Callable[[list[T]], Any],
+        result_fn: Callable[[list[T], Any], list[dict] | Awaitable[list[dict]]],
+        output_path: str | Path,
+        id_field: str = "id",
+        error_log_path: str | Path | None = None,
+        response_mime_type: str | None = None,
+        response_schema: Any = None,
+        extra_config: dict | None = None,
+        label: str = "batch_job",
+    ) -> None:
+        """Process `items` through the Gemini Batch API (mode=BATCHED only).
+
+        Items are packed `config.batch_size` per request, requests grouped
+        `config.max_requests_per_job` per job, jobs submitted, then polled
+        every `config.batch_poll_interval_s` until they finish. Returns once
+        every job this run is tracking has finished and been collected.
+
+        request_fn(batch) -> contents for one request (a str, a list of
+            parts/contents -- anything generate_content accepts), or a
+            BatchRequest when that request needs its own extra_config.
+        result_fn(batch, response) -> JSON-serialisable row dicts to append
+            to output_path (sync or async). Each row must contain `id_field`
+            so it's recognised as done next run. `response` is a normal
+            GenerateContentResponse: `.text`, and `.parsed` when a
+            response_schema was given.
+
+        Every request in the run shares `response_mime_type`,
+        `response_schema`, `extra_config`, and the config's thinking setting.
+
+        Resuming: rerun with the same items and output_path. Finished items
+        are skipped, jobs still running server-side are re-attached rather
+        than resubmitted, and items whose job failed or expired (or whose
+        individual request errored) are submitted again. See batch_jobs.py
+        for how duplicate billing is avoided.
+
+        Cost: each response is logged at `TieredPricing.for_batch()` rates.
+        Failed requests are not billed and not logged.
+        """
+        self._require_mode(GenerationMode.BATCHED, "run_batch_job")
+        runner = BatchJobRunner(
+            self,
+            items,
+            id_fn=id_fn,
+            request_fn=request_fn,
+            result_fn=result_fn,
+            output_path=Path(output_path),
+            id_field=id_field,
+            error_log_path=error_log_path,
+            response_mime_type=response_mime_type,
+            response_schema=response_schema,
+            extra_config=extra_config,
+            label=label,
+        )
+        await runner.run()
 
     @staticmethod
     def _load_done_ids(output_path: Path, id_field: str) -> set:

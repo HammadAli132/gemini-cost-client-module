@@ -23,11 +23,17 @@ depending on the model's generation: `thinking_level` ("minimal" / "low" /
 rejects a mismatched pairing at construction with ThinkingParameterError --
 see config.py for why that's fatal rather than a warning.
 
+Two ways to call Gemini, fixed per config by GenerationMode: STANDARD goes
+through the real-time API (`generate`, `run_batches`), BATCHED through the
+asynchronous, discounted Gemini Batch API (`run_batch_job`).
+
 See README.md for usage.
 """
 
+from .batch_jobs import BatchJobError, BatchRequest
 from .client import GeminiClient, PartialBatchError
 from .config import (
+    BatchInput,
     GenerationMode,
     GeminiConfig,
     ThinkingLevel,
@@ -43,6 +49,9 @@ from .utils import load_api_key, split_count
 __all__ = [
     "GeminiClient",
     "PartialBatchError",
+    "BatchRequest",
+    "BatchJobError",
+    "BatchInput",
     "GeminiConfig",
     "GenerationMode",
     "ThinkingLevel",
