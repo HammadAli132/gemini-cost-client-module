@@ -7,9 +7,8 @@ It exists to replace an ad-hoc CSV-based cost tracker that had three bugs:
 1. **Thinking tokens weren't billed.**
    - `usage_metadata.thoughts_token_count` is billed at the output-token rate.
    - It is reported in a field separate from `candidates_token_count`.
-   - The old tracker only read `candidates_token_count`, so any call using a
-     thinking budget (`thinking_budget=-1` or `>0`) had its real cost silently
-     undercounted.
+   - The old tracker only read `candidates_token_count`, so any call that did
+     any thinking had its real cost silently undercounted.
    - In one real run that was roughly 5x off: $79.77 logged vs $423 actually billed.
 
 2. **No tiered pricing.**
@@ -19,13 +18,19 @@ It exists to replace an ad-hoc CSV-based cost tracker that had three bugs:
      always billed at the cheap tier.
 
 3. **Thinking config could be silently omitted.**
-   - Nothing forced a thinking budget to be set consistently.
+   - Nothing forced a thinking setting to be applied consistently.
    - One call site simply forgot to pass `thinking_config`, so the model fell
      back to its own default thinking behavior, uncosted and unaudited.
 
-All three are fixed by putting pricing and thinking-budget settings in a single
-config object that both the API client and the cost logger read from. There is
-no call site where either can be forgotten.
+All three are fixed by putting pricing and thinking settings in a single config
+object that both the API client and the cost logger read from. There is no call
+site where either can be forgotten.
+
+That config also enforces the split between the two thinking parameters Gemini
+now has — `thinking_level` for models 3.0 and above, the legacy
+`thinking_budget` for the 2.5 family — because sending the wrong one is either
+silently ignored or a hard 400. See
+[Thinking](#thinking-thinking_level-vs-thinking_budget).
 
 ## Install
 
@@ -69,7 +74,7 @@ print(response.text)
 print(client.cost_logger.summary())
 ```
 
-For a model with tiered pricing and a thinking budget:
+For a model with tiered pricing and thinking enabled:
 
 ```python
 config = GeminiConfig(
@@ -82,7 +87,7 @@ config = GeminiConfig(
         high_tier_token_threshold=200_000,
     ),
     cache_storage_price_per_m_hour=4.50,   # hourly rent, only if you use explicit caching
-    thinking_budget=128,       # fixed floor budget, use -1 for dynamic/unbounded
+    thinking_level="low",      # 3.0+ models: minimal | low | medium | high
     resumable=True,
     log_dir="cost_logs",
     log_name="my_pro_run",
@@ -109,7 +114,8 @@ One object holds everything both the client and the logger need.
 |---|---|
 | `model` | Gemini model name |
 | `pricing` | a `TieredPricing`, see below |
-| `thinking_budget` | `None` = don't send `thinking_config` at all; `-1` = dynamic; `0` = disabled (only valid on models that allow it); `>0` = fixed token cap |
+| `thinking_budget` | **Legacy, Gemini 2.5 family only.** `None` = don't send `thinking_config` at all; `-1` = dynamic; `0` = disabled (only valid on models that allow it); `>0` = fixed token cap. See [Thinking](#thinking-thinking_level-vs-thinking_budget) |
+| `thinking_level` | **Gemini 3.0 and above only.** `"minimal"`, `"low"`, `"medium"`, or `"high"`; `None` = don't send `thinking_config` at all, letting the API apply its own default of `"medium"`. See [Thinking](#thinking-thinking_level-vs-thinking_budget) |
 | `mode` | `GenerationMode.STANDARD` or `.BATCHED`. Informational only, recorded in the log. It does not change client behavior; you call `.generate()` or `.run_batches()` directly either way |
 | `max_per_call` | how many items you intend to pack per call. Read by your own prompt-building code, for example via `split_count()` |
 | `batch_size` | work items grouped into one call in `run_batches()` |
@@ -149,6 +155,53 @@ Values for the two models this was built against:
 
 Cache pricing is identical in standard and batched generation modes.
 
+## Thinking: `thinking_level` vs `thinking_budget`
+
+Gemini changed how thinking depth is requested at the 3.0 boundary. The two
+spellings are mutually exclusive, and which one a model accepts is decided by
+its version:
+
+| Model generation | Parameter | Type | Values |
+|---|---|---|---|
+| 3.0 and above (`gemini-3.1-pro-preview`, `gemini-3.5-flash`, `gemini-3.6-flash`, ...) | `thinking_level` | string | `minimal`, `low`, `medium`, `high` |
+| Legacy 2.5 family (`gemini-2.5-flash`) | `thinking_budget` | int | `-1` dynamic, `0` off, `>0` fixed token cap |
+
+```python
+GeminiConfig(model="gemini-3.6-flash",  pricing=..., thinking_level="high")  # 3.0+
+GeminiConfig(model="gemini-2.5-flash",  pricing=..., thinking_budget=-1)     # legacy
+```
+
+`GeminiConfig` validates the pairing at construction and raises
+`ThinkingParameterError` on a mismatch, so a bad combination fails before any
+billed call is made rather than at the wire. Three things are rejected:
+
+- **`thinking_budget` on a 3.0+ model.** These models dropped support for it:
+  the API does not error, it *silently ignores* the parameter. A run you
+  believed was capped would execute uncapped and bill you for it. The error
+  tells you to use `thinking_level` instead.
+- **`thinking_level` on a 2.5 model.** The parameter did not exist yet.
+- **Both at once, on any model.** A request carrying both is rejected by the
+  API with a 400.
+
+Details worth knowing:
+
+- **Omitting both** sends no `thinking_config` at all. On a 3.0+ model the API
+  then applies its own default, `"medium"`. Setting it explicitly is still
+  worth doing: it gets recorded in the cost log, so the log states the depth the
+  run asked for instead of leaving a reader to assume.
+- **`thinking_level` values are case-insensitive** and normalised to lowercase
+  (`"HIGH"` and `"high"` are the same). An unrecognised value is rejected at
+  config construction, not as a 400 mid-run. Use the `ThinkingLevel` enum if you
+  prefer symbols to strings.
+- **Model ids without a parseable version** (a custom alias, a tuned-model
+  resource path) can't be classified, so either parameter is accepted alone —
+  but never both. `thinking_parameter_for(model)` returns `None` for these.
+- The version is read from anywhere in the model id, so `models/...` and
+  `publishers/google/models/...` prefixes work.
+
+`gemini-2.5-flash` is scheduled for deprecation, but `thinking_budget` remains
+fully supported here for as long as you keep using that model.
+
 ## Cost logs
 
 Logs are JSON rather than CSV, one file per run. A log has three top-level keys:
@@ -170,7 +223,8 @@ Logs are JSON rather than CSV, one file per run. A log has three top-level keys:
       "cache_read_price_per_m": 0.2, "cache_read_price_per_m_high": 0.4,
       "cache_read_price_per_m_by_modality": null
     },
-    "thinking_budget": -1,
+    "thinking_budget": null,
+    "thinking_level": "low",
     "mode": "batched",
     "max_per_call": 25,
     "batch_size": 1,
@@ -184,7 +238,8 @@ Logs are JSON rather than CSV, one file per run. A log has three top-level keys:
   },
   "priceResults": {
     "total_calls": 3339,
-    "thinking_budget": -1,
+    "thinking_budget": null,
+    "thinking_level": "low",
     "generation_mode": "batched",
     "total_input_tokens": 3408706,
     "total_cached_tokens": 1200000,
@@ -233,7 +288,8 @@ Logs are JSON rather than CSV, one file per run. A log has three top-level keys:
 | Key | Meaning |
 |---|---|
 | `total_calls` | How many Gemini calls have been recorded in this log. Failed calls are never counted, because Gemini does not bill a request that errored before returning |
-| `thinking_budget` | The thinking budget in effect for this run. Copied from config, refreshed on every restart. It describes settings, not accumulated totals |
+| `thinking_budget` | The legacy token budget in effect for this run, on a Gemini 2.5 model. `null` on 3.0+ models, which do not accept it. Copied from config, refreshed on every restart. It describes settings, not accumulated totals |
+| `thinking_level` | The thinking level in effect for this run, on a Gemini 3.0+ model. `null` on 2.5 models, and `null` on a 3.0+ model when it was left unset (in which case the API applied its own default, `"medium"`). At most one of this and `thinking_budget` is ever non-`null`. Refreshed on every restart, same as above |
 | `generation_mode` | `"standard"` or `"batched"`, copied from `GeminiConfig.mode`. Informational only |
 
 **Token totals**
@@ -295,6 +351,9 @@ total_cost_usd == cost_input_usd + cost_output_usd + cost_cache_storage_usd
 - They are never hidden inside `candidate_tokens`.
 - Billing still folds them into `output_tokens` and `cost_output_usd`, because
   that is what Gemini actually charges for.
+- This is unaffected by which parameter set the thinking depth. `thinking_level`
+  and `thinking_budget` change how much the model thinks, not how the resulting
+  `thoughts_token_count` is counted or priced.
 
 ### Resumability
 

@@ -38,7 +38,12 @@ MY_CONFIG = GeminiConfig(
         input_price_per_m_high=4.00, output_price_per_m_high=18.00,
         high_tier_token_threshold=200_000,
     ),
-    thinking_budget=2048,
+    # Thinking depth. Which parameter is valid depends on the model above:
+    #   - 3.0 and up (as here):  thinking_level="minimal"|"low"|"medium"|"high"
+    #   - legacy 2.5 family:     thinking_budget=-1 | 0 | a token count
+    # Setting the wrong one for the model raises ThinkingParameterError at
+    # construction, so this script won't even reach the fake backend.
+    thinking_level="medium",
     mode=GenerationMode.STANDARD,   # or GenerationMode.BATCHED
     resumable=True,
     log_dir="cost_logs",
@@ -69,7 +74,11 @@ def fake_responder(call_number: int, **_kwargs) -> SimpleNamespace:
             prompt_token_count=500 + call_number * 37,
             cached_content_token_count=0,
             candidates_token_count=120,
-            thoughts_token_count=80 if MY_CONFIG.thinking_budget not in (None, 0) else 0,
+            thoughts_token_count=(
+                80
+                if (MY_CONFIG.thinking_budget not in (None, 0) or MY_CONFIG.thinking_level is not None)
+                else 0
+            ),
         ),
     )
 
@@ -106,7 +115,8 @@ async def run_batched(client: GeminiClient) -> None:
 
 async def main() -> None:
     print(f"Config: model={MY_CONFIG.model!r} mode={MY_CONFIG.mode.value} "
-          f"resumable={MY_CONFIG.resumable} thinking_budget={MY_CONFIG.thinking_budget}")
+          f"resumable={MY_CONFIG.resumable} thinking_budget={MY_CONFIG.thinking_budget} "
+          f"thinking_level={MY_CONFIG.thinking_level_value!r}")
 
     client = offline_client(MY_CONFIG, responder=fake_responder)
 

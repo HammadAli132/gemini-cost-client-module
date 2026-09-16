@@ -5,8 +5,8 @@ Three runnable examples:
   1. A single STANDARD-mode call against gemini-2.5-flash (flat pricing +
      discounted cache reads).
   2. A resumable BATCHED run against gemini-3.1-pro-preview (tiered
-     pricing + dynamic thinking budget), one call per batch, generating
-     short sentences for a handful of topics, checkpointed to output.jsonl.
+     pricing + thinking_level), one call per batch, generating short
+     sentences for a handful of topics, checkpointed to output.jsonl.
   3. A resumable BATCHED run making SEVERAL calls per batch, showing how to
      checkpoint partially-completed batches so a mid-batch failure doesn't
      re-bill the calls that already succeeded.
@@ -49,6 +49,12 @@ async def run_standard() -> None:
         # Hourly rent for keeping an explicit cache alive (separate charge
         # from cache reads). Only needed if you call record_cache_storage().
         cache_storage_price_per_m_hour=1.00,
+        # gemini-2.5-flash is the legacy generation, so thinking depth here is
+        # a token budget, NOT thinking_level (which 2.5 models don't accept):
+        #     thinking_budget=-1     # dynamic
+        #     thinking_budget=0      # thinking off
+        #     thinking_budget=512    # fixed cap
+        # Left unset below, so no thinking_config is sent at all.
         mode=GenerationMode.STANDARD,
         resumable=False,          # one-off script run -- own timestamped log file
         log_dir="cost_logs",
@@ -79,7 +85,13 @@ async def run_batched() -> None:
             high_tier_token_threshold=200_000,
         ),
         cache_storage_price_per_m_hour=4.50,
-        thinking_budget=-1,        # dynamic -- swap to a fixed small value (e.g. 128) to cap spend
+        # gemini-3.1-pro-preview is a 3.0+ model, so thinking depth is set with
+        # thinking_level, not the legacy thinking_budget (which 3.0+ models
+        # ignore -- passing it here raises ThinkingParameterError rather than
+        # letting an uncapped run bill you).
+        # "minimal"/"low" to cut spend, "high" for harder reasoning; omit
+        # entirely to get the API default, "medium".
+        thinking_level="high",
         mode=GenerationMode.BATCHED,
         max_per_call=10,
         batch_size=1,              # each work item is already one full call
