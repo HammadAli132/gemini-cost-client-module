@@ -28,8 +28,12 @@ def build_client():
     """Factory fixture: build_client(config, responder=None) -> GeminiClient
     wired to a fake offline backend, no network, no real API key needed."""
 
-    def _build(config: GeminiConfig, responder: Callable[..., Any] | None = None) -> GeminiClient:
-        return offline_client(config, responder)
+    def _build(
+        config: GeminiConfig,
+        responder: Callable[..., Any] | None = None,
+        batch_responder: Callable[[str, dict], dict] | None = None,
+    ) -> GeminiClient:
+        return offline_client(config, responder, batch_responder)
 
     return _build
 
@@ -60,6 +64,7 @@ def make_config(tmp_path, pricing: TieredPricing, **overrides) -> GeminiConfig:
         mode=GenerationMode.STANDARD,
         max_retries=2,
         retry_base_delay_s=0.0,
+        batch_poll_interval_s=0.0,
     )
     defaults.update(overrides)
     return GeminiConfig(**defaults)

@@ -6,16 +6,17 @@ configs mixed in (that's what mock_run_demo.py is for; this script is for
 
 How to use:
   1. Edit MY_CONFIG below to whatever you're planning to actually run with.
-  2. Edit PROMPTS (and, if mode=BATCHED, ITEMS) to look like your real usage.
+  2. Edit PROMPTS (STANDARD) or ITEMS (BATCHED) to look like your real usage.
   3. Run:  uv run python tests/try_config.py
   4. Open the printed log path and eyeball metaData / priceResults / logs.
   5. Run it again (same config) to see resumable=True append vs
      resumable=False create a fresh timestamped file, exactly as it would
      in production.
 
-Nothing here calls google.genai -- GeminiClient._client is swapped for an
-in-memory fake that returns synthetic usage_metadata, so this is safe to
-run as many times as you like with zero API cost and zero API key needed.
+Nothing here reaches the Gemini API -- GeminiClient._client is swapped for
+an in-memory fake that returns synthetic usage_metadata (and, for BATCHED,
+synthetic batch jobs), so this is safe to run as many times as you like with
+zero API cost and zero API key needed.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from types import SimpleNamespace
 from gemini_cost_client.client import GeminiClient
 from gemini_cost_client.config import GeminiConfig, GenerationMode, TieredPricing
 
-from fake_backend import offline_client
+from fake_backend import offline_client, rest_response
 
 # --------------------------------------------------------------------------
 # 1. YOUR CONFIG -- edit this to match what you actually plan to run.
@@ -44,7 +45,8 @@ MY_CONFIG = GeminiConfig(
     # Setting the wrong one for the model raises ThinkingParameterError at
     # construction, so this script won't even reach the fake backend.
     thinking_level="medium",
-    mode=GenerationMode.STANDARD,   # or GenerationMode.BATCHED
+    mode=GenerationMode.STANDARD,   # or GenerationMode.BATCHED for the Batch API
+    batch_poll_interval_s=0.0,      # BATCHED only; the fake backend finishes instantly
     resumable=True,
     log_dir="cost_logs",
     log_name="try_config",          # writes to cost_logs/try_config.cost.json (resumable=True)
@@ -83,17 +85,15 @@ def fake_responder(call_number: int, **_kwargs) -> SimpleNamespace:
     )
 
 
-async def _process_fn(client: GeminiClient, batch: list[dict], call_index: int) -> list[dict]:
-    response = await client.generate(
-        contents=str([item["id"] for item in batch]),
-        label="try_config_batch",
-        call_index=call_index,
-        n_items=len(batch),
+def fake_batch_responder(key: str, request: dict) -> dict:
+    """Same synthetic usage as fake_responder, in the REST shape a Batch API
+    job returns (used when MY_CONFIG.mode is BATCHED)."""
+    return rest_response(
+        f"fake-batch-response-{key}",
+        prompt_tokens=500,
+        candidate_tokens=120,
+        thinking_tokens=80 if (MY_CONFIG.thinking_budget not in (None, 0) or MY_CONFIG.thinking_level is not None) else 0,
     )
-    return [
-        {"id": item["id"], "output": f"result-for-{item['id']}"}
-        for item in batch
-    ]
 
 
 async def run_standard(client: GeminiClient) -> None:
@@ -103,14 +103,20 @@ async def run_standard(client: GeminiClient) -> None:
 
 
 async def run_batched(client: GeminiClient) -> None:
+    """The real Batch API path: one job, collected, priced at batch rates."""
     output_path = f"{MY_CONFIG.log_dir}/{MY_CONFIG.log_name}_output.jsonl"
-    await client.run_batches(
+    await client.run_batch_job(
         ITEMS,
         id_fn=lambda it: it["id"],
-        process_fn=_process_fn,
+        request_fn=lambda batch: str([item["id"] for item in batch]),
+        result_fn=lambda batch, response: [
+            {"id": item["id"], "output": response.text} for item in batch
+        ],
         output_path=output_path,
+        label="try_config_batch",
     )
     print(f"  batch output written to: {output_path}")
+    print(f"  job ledger: {output_path}.batch_jobs.json")
 
 
 async def main() -> None:
@@ -118,7 +124,7 @@ async def main() -> None:
           f"resumable={MY_CONFIG.resumable} thinking_budget={MY_CONFIG.thinking_budget} "
           f"thinking_level={MY_CONFIG.thinking_level_value!r}")
 
-    client = offline_client(MY_CONFIG, responder=fake_responder)
+    client = offline_client(MY_CONFIG, responder=fake_responder, batch_responder=fake_batch_responder)
 
     if MY_CONFIG.mode == GenerationMode.STANDARD:
         await run_standard(client)
