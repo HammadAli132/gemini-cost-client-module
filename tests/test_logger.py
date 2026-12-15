@@ -115,6 +115,45 @@ def test_record_returns_call_cost_and_matches_logged_entry(tmp_path, flat_pricin
     assert entry["call_cost_usd"] == round(cc.cost_usd, 6)
 
 
+def test_thinking_level_recorded_and_refreshed_on_resume(tmp_path, flat_pricing):
+    """thinking_level describes the config in effect, so -- like
+    thinking_budget -- it must be rewritten on a resumed restart rather than
+    left showing whatever the previous run used."""
+    first = make_config(tmp_path, flat_pricing, model="gemini-3.5-flash",
+                        thinking_level="low", resumable=True)
+    logger1 = CostLogger(first)
+    logger1.record(1, "call", 1, make_usage())
+    assert logger1.data["priceResults"]["thinking_level"] == "low"
+    assert logger1.data["priceResults"]["thinking_budget"] is None
+    assert logger1.data["metaData"]["thinking_level"] == "low"
+
+    resumed = make_config(tmp_path, flat_pricing, model="gemini-3.5-flash",
+                          thinking_level="high", resumable=True)
+    logger2 = CostLogger(resumed)
+    assert logger2.data["priceResults"]["thinking_level"] == "high"
+    assert len(logger2.data["logs"]) == 1, "prior history must survive the refresh"
+
+
+def test_thinking_level_backfilled_into_a_log_written_before_it_existed(tmp_path, flat_pricing):
+    """Logs written by an older version of this module have no
+    thinking_level key; resuming one must not KeyError."""
+    config = make_config(tmp_path, flat_pricing, model="gemini-3.6-flash",
+                         thinking_level="minimal", resumable=True)
+    stale = {
+        "metaData": {"model": "gemini-3.6-flash"},
+        "priceResults": {"total_calls": 2, "thinking_budget": None, "total_cost_usd": 1.0},
+        "logs": [{"call_index": 1}, {"call_index": 2}],
+    }
+    log_path = tmp_path / "cost_logs" / "run.cost.json"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(json.dumps(stale))
+
+    logger = CostLogger(config)
+    assert logger.data["priceResults"]["thinking_level"] == "minimal"
+    assert logger.data["priceResults"]["total_calls"] == 2, "existing totals preserved"
+    logger.record(3, "call", 1, make_usage())  # must not KeyError on backfilled keys
+
+
 def test_metadata_refreshed_but_past_log_entries_untouched_on_resume(tmp_path, flat_pricing):
     """metaData/priceResults config fields (e.g. pricing) refresh on restart,
     but already-written `logs` entries must keep the pricing that was in

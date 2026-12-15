@@ -10,6 +10,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from google.genai import types as genai_types
 
 from tests.conftest import make_config, make_usage
 
@@ -47,6 +48,43 @@ def test_generate_omits_thinking_config_when_none(build_client, tmp_path, flat_p
 
     call = client._client.models.calls[0]
     assert call["config"].thinking_config is None
+
+
+@pytest.mark.parametrize("level", ["minimal", "low", "medium", "high"])
+def test_generate_applies_thinking_level_from_config(build_client, tmp_path, flat_pricing, level):
+    """Also pins the handoff to the SDK: this module's lowercase values are
+    what google-genai's own ThinkingLevel enum accepts (it normalises them to
+    its uppercase members, which is what goes on the wire)."""
+    config = make_config(
+        tmp_path, flat_pricing, model="gemini-3.5-flash", thinking_level=level
+    )
+    client = build_client(config)
+
+    asyncio.run(client.generate("hello"))
+
+    call = client._client.models.calls[0]
+    assert call["config"].thinking_config.thinking_level == genai_types.ThinkingLevel(level.upper())
+
+
+def test_generate_never_sends_both_thinking_parameters(build_client, tmp_path, flat_pricing):
+    """Belt and braces on top of the config-level rejection: whichever
+    parameter a config carries, the request must never carry the other --
+    the API 400s on a ThinkingConfig holding both."""
+    modern = build_client(
+        make_config(tmp_path, flat_pricing, model="gemini-3.6-flash", thinking_level="low")
+    )
+    asyncio.run(modern.generate("hello"))
+    thinking = modern._client.models.calls[0]["config"].thinking_config
+    assert thinking.thinking_level == genai_types.ThinkingLevel.LOW
+    assert thinking.thinking_budget is None
+
+    legacy = build_client(
+        make_config(tmp_path, flat_pricing, model="gemini-2.5-flash", thinking_budget=512)
+    )
+    asyncio.run(legacy.generate("hello"))
+    thinking = legacy._client.models.calls[0]["config"].thinking_config
+    assert thinking.thinking_budget == 512
+    assert thinking.thinking_level is None
 
 
 def test_generate_retries_then_succeeds_and_logs_once(build_client, tmp_path, flat_pricing):

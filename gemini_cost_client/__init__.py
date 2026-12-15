@@ -12,15 +12,36 @@ Exists to fix three gaps found in an earlier ad-hoc cost tracker:
      tokens, 4/18 over) was never implemented -- every call was billed at
      the low tier regardless of actual context size.
   3. A thinking-capable model called with no explicit thinking_config
-     silently uses its default (dynamic) thinking budget -- centralizing
-     the call behind GeminiClient means thinking_budget is always applied
-     from config, never accidentally omitted at a call site.
+     silently uses its default thinking depth -- centralizing the call
+     behind GeminiClient means the thinking setting is always applied from
+     config, never accidentally omitted at a call site.
+
+Thinking depth is set by one of two mutually-exclusive parameters,
+depending on the model's generation: `thinking_level` ("minimal" / "low" /
+"medium" / "high") for Gemini 3.0 and above, and the legacy
+`thinking_budget` token count for the Gemini 2.5 family. GeminiConfig
+rejects a mismatched pairing at construction with ThinkingParameterError --
+see config.py for why that's fatal rather than a warning.
+
+Two ways to call Gemini, fixed per config by GenerationMode: STANDARD goes
+through the real-time API (`generate`, `run_batches`), BATCHED through the
+asynchronous, discounted Gemini Batch API (`run_batch_job`).
 
 See README.md for usage.
 """
 
+from .batch_jobs import BatchJobError, BatchRequest
 from .client import GeminiClient, PartialBatchError
-from .config import GenerationMode, GeminiConfig, TieredPricing
+from .config import (
+    BatchInput,
+    GenerationMode,
+    GeminiConfig,
+    ThinkingLevel,
+    ThinkingParameterError,
+    TieredPricing,
+    gemini_version,
+    thinking_parameter_for,
+)
 from .logger import CostLogger
 from .pricing import CallCost, price_call
 from .utils import load_api_key, split_count
@@ -28,9 +49,16 @@ from .utils import load_api_key, split_count
 __all__ = [
     "GeminiClient",
     "PartialBatchError",
+    "BatchRequest",
+    "BatchJobError",
+    "BatchInput",
     "GeminiConfig",
     "GenerationMode",
+    "ThinkingLevel",
+    "ThinkingParameterError",
     "TieredPricing",
+    "gemini_version",
+    "thinking_parameter_for",
     "load_api_key",
     "CostLogger",
     "CallCost",

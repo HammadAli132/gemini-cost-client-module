@@ -1,6 +1,6 @@
 """
 Standalone, fully-offline demo script (not part of the pytest suite) that
-exercises all four generation-logging combinations against a fake
+exercises every generation-logging combination against a fake
 google-genai backend and writes real files to ./cost_logs/, so you can open
 them and see exactly what a run produces:
 
@@ -9,11 +9,14 @@ them and see exactly what a run produces:
      not overwrite, across a process restart
   3. standard mode,  resumable=False  (two separate runs) -> two separate
      timestamped files, neither touches the other
-  4. batched mode,   resumable=True   (run_batches, then resumed)
-  5. batched mode,   resumable=False  (run_batches, one-off)
+  4. standard mode,  resumable=True   (run_batches, then resumed)
+  5. standard mode,  resumable=False  (run_batches, one-off)
+  6. BATCHED mode (real Batch API),  resumable=True  (run_batch_job, then
+     resumed with more items) -> discounted cost entries, a job ledger,
+     and only the new items submitted on the second run
 
 No network access is made -- GeminiClient._client is swapped for a fake
-that returns canned usage_metadata synchronously.
+that returns canned usage_metadata / batch jobs synchronously.
 
 Run with:  uv run python tests/mock_run_demo.py
 """
@@ -119,11 +122,11 @@ async def _process_fn(client: GeminiClient, batch: list[dict], call_index: int) 
 
 
 async def demo_batched_resumable():
-    print("\n== 4. BATCHED mode, resumable=True (run_batches, then resumed) ==")
+    print("\n== 4. STANDARD mode, resumable=True (run_batches: concurrent real-time calls, then resumed) ==")
     cfg = GeminiConfig(
         model="gemini-2.5-flash",
         pricing=PRICING,
-        mode=GenerationMode.BATCHED,
+        mode=GenerationMode.STANDARD,
         batch_size=2,
         max_concurrency=3,
         resumable=True,
@@ -147,11 +150,11 @@ async def demo_batched_resumable():
 
 
 async def demo_batched_non_resumable():
-    print("\n== 5. BATCHED mode, resumable=False ==")
+    print("\n== 5. STANDARD mode, resumable=False (run_batches, one-off) ==")
     cfg = GeminiConfig(
         model="gemini-2.5-flash",
         pricing=PRICING,
-        mode=GenerationMode.BATCHED,
+        mode=GenerationMode.STANDARD,
         batch_size=3,
         max_concurrency=2,
         resumable=False,
@@ -167,6 +170,50 @@ async def demo_batched_non_resumable():
     print(f"  output rows: {len(output_path.read_text().splitlines())} (expect 5)")
 
 
+async def demo_batch_api_resumable():
+    print("\n== 6. BATCHED mode, resumable=True (run_batch_job: real Batch API, then resumed) ==")
+    cfg = GeminiConfig(
+        model="gemini-3.5-flash",
+        pricing=PRICING,
+        thinking_level="low",
+        mode=GenerationMode.BATCHED,
+        batch_size=2,
+        max_requests_per_job=2,
+        batch_poll_interval_s=0.0,
+        resumable=True,
+        log_dir=str(LOG_DIR),
+        log_name="batch_api_resumable",
+    )
+    output_path = LOG_DIR / "batch_api_output.jsonl"
+    items = [{"id": f"item-{i}"} for i in range(6)]
+
+    def request_fn(batch):
+        return "Process: " + ", ".join(it["id"] for it in batch)
+
+    def result_fn(batch, response):
+        return [{"id": it["id"], "output": response.text} for it in batch]
+
+    client = offline_client(cfg)
+    await client.run_batch_job(items, id_fn=lambda it: it["id"], request_fn=request_fn,
+                               result_fn=result_fn, output_path=output_path)
+
+    # Same fake "server" for the second run, as in production -- the
+    # previous run's jobs live server-side, not in the client object.
+    client2 = offline_client(cfg)
+    client2._client = client._client
+    more_items = items + [{"id": f"item-{i}"} for i in range(6, 8)]
+    await client2.run_batch_job(more_items, id_fn=lambda it: it["id"], request_fn=request_fn,
+                                result_fn=result_fn, output_path=output_path)
+
+    rows = output_path.read_text().splitlines()
+    pr = client2.cost_logger.data["priceResults"]
+    print(f"  output rows on disk: {len(rows)} (expect 8, none duplicated)")
+    print(f"  realized rates: input ${pr['input_price_per_m']:.2f}/M, output ${pr['output_price_per_m']:.2f}/M "
+          f"(config: ${PRICING.input_price_per_m:.2f} / ${PRICING.output_price_per_m:.2f} -- halved for batch)")
+    print(f"  job ledger: {output_path.name}.batch_jobs.json")
+    print(f"  cost log: {client2.cost_logger.log_path}")
+
+
 async def main():
     if LOG_DIR.exists():
         shutil.rmtree(LOG_DIR)
@@ -176,6 +223,7 @@ async def main():
     await demo_standard_non_resumable()
     await demo_batched_resumable()
     await demo_batched_non_resumable()
+    await demo_batch_api_resumable()
 
     print(f"\nAll mock logs written under: {LOG_DIR}")
     print("Files created:")
